@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*_pianoroll.png
+soundfonts/
+logs/
+build/
+dist/
+.DS_Store
