@@ -10,7 +10,8 @@ Abre un archivo `.mid` y muestra las notas cayendo sobre un teclado de 88 teclas
 - cambiar el instrumento de cada pista,
 - conectar tu piano MIDI, ver lo que tocas en tiempo real y que suene con cualquier instrumento,
 - grabar lo que tocas encima de la canción o desde cero,
-- editar notas (mover, alargar, añadir, borrar, deshacer) y guardar el resultado como `.mid`.
+- editar notas (mover, alargar, añadir, borrar, deshacer) y guardar el resultado como `.mid`,
+- convertir una canción a MIDI desde un enlace de YouTube, Spotify o SoundCloud, o desde un mp3, con [Muscriptor](https://github.com/muscriptor/muscriptor).
 
 ## Instalación (macOS)
 
@@ -36,6 +37,55 @@ Pasa los tests, genera el icono, compila `Musamy.app` con PyInstaller y la insta
 - Registro del cable MIDI: `~/Library/Logs/Musamy/midi_input.log`
 - Grabaciones nuevas: `~/Music/Musamy/`
 - Para abrir un `.mid` con Musamy: clic derecho > Abrir con > Musamy
+
+## Importar canciones (audio a MIDI con Muscriptor)
+
+Pulsa **I** (o el botón *Importar canción*) y pega un enlace de **YouTube, Spotify o SoundCloud**. Si ya lo tienes copiado, el cuadro lo rellena solo y te dice qué ha detectado. También puedes **arrastrar un mp3** (o wav, m4a, flac…) a la ventana, o abrirlo con clic derecho > Abrir con > Musamy: se convierte directamente.
+
+- **Spotify** no permite descargar su audio, así que Musamy lee el título y el artista y busca la misma canción en YouTube. Solo enlaces de canciones, no listas ni álbumes.
+- **Calidad:** Rápido (small, ~100M), Equilibrado (medium, ~300M) o Máxima calidad (large, ~1.3B). Usa la GPU del Mac (MPS).
+- **Solo piano:** obliga al modelo a transcribirlo todo como piano, útil para sacar una canción para tocarla.
+- El MIDI se guarda en `~/Music/Musamy/Transcripciones/` y se abre solo. Si conviertes lo mismo otra vez, sale al instante desde la caché (`~/Library/Caches/Musamy/`).
+
+Mejoras sobre Muscriptor (en `muscriptor_worker.py`):
+
+- **Dinámica:** Muscriptor escribe todas las notas con velocity 100. Musamy estima la fuerza de cada nota a partir de la energía de su fundamental y sus armónicos en el ataque.
+- **Modo solo piano**, **caché**, **progreso** por fragmentos y **cancelación** con Esc.
+
+### Instalación (una vez)
+
+```bash
+brew install ffmpeg
+./packaging/install_muscriptor.sh   # entorno aparte con PyTorch (~1 GB)
+```
+
+Muscriptor va en su propio entorno (`~/Library/Application Support/Musamy/muscriptor-env`), y Musamy lo llama como un proceso aparte. Así la app sigue pesando unos 75 MB en lugar de más de 1 GB.
+
+### Token de Hugging Face
+
+Los pesos de Muscriptor están en Hugging Face y piden aceptar su licencia, así que hace falta un token **tuyo**. Este repositorio no incluye ninguno.
+
+1. Crea una cuenta en [huggingface.co/join](https://huggingface.co/join).
+2. Acepta la licencia de cada modelo que quieras usar. Es gratis y el acceso es inmediato. En *I am a* elige *Musician*.
+   - [muscriptor-small](https://huggingface.co/MuScriptor/muscriptor-small): *Rápido*
+   - [muscriptor-medium](https://huggingface.co/MuScriptor/muscriptor-medium): *Equilibrado*
+   - [muscriptor-large](https://huggingface.co/MuScriptor/muscriptor-large): *Máxima calidad*
+3. Crea un token de tipo **Read** en [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) y cópialo (empieza por `hf_`).
+4. En Musamy, pulsa **I** e intenta convertir algo. Se abrirá el cuadro *Acceso a Muscriptor*: pega el token con Cmd+V y pulsa Enter.
+
+Musamy lo guarda donde lo guarda la propia herramienta de Hugging Face, en `~/.cache/huggingface/token`, fuera de este proyecto. No hace falta volver a ponerlo. Si eliges un modelo cuya licencia no has aceptado, Musamy usa el más parecido que sí la tenga y te lo indica.
+
+También puedes configurarlo desde la terminal:
+
+```bash
+"$HOME/Library/Application Support/Musamy/muscriptor-env/bin/hf" auth login
+# o, solo para una sesión:
+export HF_TOKEN=hf_...
+```
+
+El token es como una contraseña: no lo subas a ningún repositorio ni lo pegues en chats. Si se filtra, bórralo en la página de tokens y crea otro.
+
+Licencias: el código de Muscriptor es MIT. Los pesos son **CC BY-NC 4.0**, solo uso no comercial, y sus condiciones prohíben transcribir música sobre la que no tengas derechos. Descargar audio de YouTube, Spotify o SoundCloud también es responsabilidad de quien lo usa.
 
 ## Uso desde la terminal
 
@@ -75,7 +125,8 @@ Todo lo que llega por el cable se guarda en `~/Library/Logs/Musamy/midi_input.lo
 | Inicio | Volver al principio |
 | Clic en la barra superior | Saltar a ese punto |
 | E | Exportar la canción como PNG |
-| O | Abrir otro archivo |
+| I | Importar canción: enlace de YouTube/Spotify/SoundCloud o audio, a MIDI |
+| O | Abrir un .mid o un audio |
 | H | Mostrar / ocultar ayuda |
 
 ### Editar notas (en pausa)
@@ -102,9 +153,20 @@ Todo lo que llega por el cable se guarda en `~/Library/Logs/Musamy/midi_input.lo
 | `midi_parser.py` | Modelo de la canción; leer y guardar `.mid` |
 | `gm.py` | Nombres de los 128 instrumentos General MIDI |
 | `keyboard.py` | Posición de cada tecla |
+| `importer.py` | Detecta el enlace o archivo, descarga con yt-dlp y lanza la transcripción |
+| `muscriptor_worker.py` | Corre en el entorno de Muscriptor: transcribe, estima la dinámica e informa del progreso |
+| `packaging/` | Compilar e instalar `Musamy.app`, el icono e instalar Muscriptor |
 
 ## Tests
 
 ```bash
 .venv/bin/python -m unittest discover -s tests
+# los del worker, con el Python de Muscriptor:
+"$HOME/Library/Application Support/Musamy/muscriptor-env/bin/python" -m unittest tests.test_worker
 ```
+
+## Créditos
+
+- [Muscriptor](https://github.com/muscriptor/muscriptor) de Kyutai y Mirelo (código MIT, pesos CC BY-NC 4.0)
+- [FluidSynth](https://www.fluidsynth.org/) (LGPL) y el banco de sonidos [GeneralUser GS](https://github.com/mrbumpy409/GeneralUser-GS)
+- [yt-dlp](https://github.com/yt-dlp/yt-dlp), [mido](https://github.com/mido/mido), [python-rtmidi](https://github.com/SpotlightKid/python-rtmidi) y [pygame-ce](https://github.com/pygame-community/pygame-ce)

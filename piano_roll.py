@@ -16,6 +16,7 @@ import pygame
 from editor import Editor
 from engine import LIVE_CHANNEL, Player, make_synth
 from gm import FAMILIES, GM_NAMES
+from importer import MODELS, SOURCE_LABEL, ImportJob, classify, save_hf_token
 from live import SUSTAIN, DualChannelFilter, MidiInput, Recorder
 from midi_parser import Part, empty_song, load_midi, save_midi
 from roll import KEYBOARD_H, Roll
@@ -36,7 +37,7 @@ RECORD = (235, 70, 70)
 LIVE_PEDAL = (255, 176, 64)
 SNAPS = [(0, "libre"), (1, "1 pulso"), (2, "1/2 pulso"), (4, "1/4 pulso")]
 HELP = ("ESPACIO play/pausa · Flechas/rueda mover · +/- zoom · [ ] velocidad · R grabar · "
-        "N nuevo · S guardar · P silencio · G rejilla · Tab panel · E PNG · O abrir")
+        "I importar canción · N nuevo · S guardar · P silencio · G rejilla · Tab panel · O abrir")
 
 
 def load_font(size, bold=False):
@@ -59,8 +60,8 @@ def ask_file() -> str | None:
     """Selector de archivos nativo (macOS: osascript, Linux: zenity)."""
     try:
         if sys.platform == "darwin":
-            script = ('POSIX path of (choose file with prompt "Elige un archivo MIDI" '
-                      'of type {"public.midi-audio", "mid", "midi"})')
+            script = ('POSIX path of (choose file with prompt "Elige un MIDI o un audio (mp3, wav…)" '
+                      'of type {"public.midi-audio", "public.audio", "public.movie", "mid", "midi"})')
             r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
         else:
             r = subprocess.run(["zenity", "--file-selection", "--file-filter=*.mid *.midi"],
@@ -68,6 +69,17 @@ def ask_file() -> str | None:
     except FileNotFoundError:
         return None
     return r.stdout.strip() or None
+
+
+def read_clipboard() -> str:
+    try:
+        return subprocess.run(["pbpaste"], capture_output=True, text=True, timeout=2).stdout
+    except Exception:
+        return ""
+
+
+def open_url(url):
+    subprocess.Popen(["open", url])
 
 
 def export_png(roll: Roll, midi_path: str | None) -> str:
@@ -127,10 +139,18 @@ class App:
         self.drag = None
         self.last_click = (0, (0, 0))
         self.picker = None              # ("part", key) | ("live",)
+        self.job = None                 # ImportJob en marcha
+        self.importing = None           # cuadro de importar: {"mode", "text", "msg"}
+        self.pending_source = None      # se reintenta tras dar acceso a Hugging Face
+        self.import_model_i = 1         # medium
+        self.import_piano_only = False
         self.panel_scroll = 0
         self.show_panel = True
         self.show_help = True
         self.areas: list[tuple[pygame.Rect, callable]] = []
+        self._target = self.areas
+        self.labels: dict = {}
+        self.panel_labels: dict = {}
         self.modal: list[tuple[pygame.Rect, callable]] = []   # zonas del selector
         self.auditions: list[tuple[float, int, int]] = []
         self.message, self.message_until = "", 0
@@ -141,7 +161,7 @@ class App:
         if warning:
             self.flash(warning, 6000)
         if path:
-            self.open(path)
+            self.open_any(path)      # .mid, audio o enlace (también «Abrir con > Musamy»)
 
     # --- utilidades ------------------------------------------------------------------
     def flash(self, text, ms=3000):
@@ -513,25 +533,209 @@ class App:
                 self.player.seek(-LEAD_IN)
             self.player.play()
 
+    # --- importar canción (enlace / audio → MIDI con Muscriptor) -------------------------
+    def open_any(self, path_or_text):
+        """Abre un .mid, o convierte un audio/enlace."""
+        src = classify(path_or_text)
+        if src and src.kind == "midi":
+            self.open(src.value)
+        elif src and src.kind in ("file", "youtube", "soundcloud", "spotify", "url"):
+            self.start_import(src)
+        else:
+            self.flash("No reconozco ese archivo: usa un .mid o un audio (mp3, wav, m4a…)", 3500)
+
+    def open_import(self, mode="link", msg=""):
+        clip = read_clipboard().strip() if mode == "link" else ""
+        src = classify(clip) if clip and len(clip) < 2000 else None
+        text = clip if src and src.kind not in ("midi", "unsupported") else ""
+        self.importing = {"mode": mode, "text": text, "msg": msg}
+
+    def start_import(self, src):
+        if src is None:
+            self.flash("Pega un enlace de YouTube, Spotify o SoundCloud, o la ruta de un audio", 3500)
+            return
+        if src.kind == "unsupported":
+            self.flash("De Spotify solo vale el enlace de una canción (no listas ni álbumes)", 4000)
+            return
+        if src.kind == "midi":
+            self.importing = None
+            self.open(src.value)
+            return
+        if self.job:
+            self.flash("Ya hay una conversión en marcha (Esc la cancela)", 3000)
+            return
+        self.importing = None
+        self.pending_source = src
+        self.job = ImportJob(src, MODELS[self.import_model_i][0], self.import_piano_only)
+        self.job.start()
+
+    def check_job(self):
+        job = self.job
+        if not job or not job.finished:
+            return
+        self.job = None
+        if sys.stdout:
+            print(f"{APP_NAME}: importación -> {job.result or f'error [{job.error_kind}] {job.error}'}", flush=True)
+        if job.result:
+            self.pending_source = None
+            self.open(job.result)
+            self.flash(f"Transcripción lista: {os.path.basename(job.result)}", 5000)
+        elif job.error_kind == "auth":
+            self.open_import("token", job.error or "")
+        elif job.error_kind == "cancelled":
+            self.flash("Conversión cancelada", 2000)
+        else:
+            self.flash(f"No se pudo convertir: {job.error}", 9000)
+
+    def submit_token(self):
+        token = self.importing["text"].strip()
+        if not token:
+            return
+        self.importing["msg"] = "Comprobando el token…"
+        self.draw()
+        ok, msg = save_hf_token(token)
+        if ok:
+            self.importing = None
+            self.flash("Acceso a Muscriptor listo", 3000)
+            if self.pending_source:
+                self.start_import(self.pending_source)
+        else:
+            self.importing["msg"] = msg
+            self.importing["text"] = ""
+
+    def import_key(self, k, cmd):
+        imp = self.importing
+        if k == pygame.K_ESCAPE:
+            self.importing = None
+        elif k in (pygame.K_RETURN, pygame.K_KP_ENTER):
+            if imp["mode"] == "token":
+                self.submit_token()
+            else:
+                self.start_import(classify(imp["text"]))
+        elif k == pygame.K_BACKSPACE:
+            imp["text"] = "" if cmd else imp["text"][:-1]
+        elif cmd and k == pygame.K_v:
+            imp["text"] += read_clipboard().strip()
+        return True
+
+    def pick_audio_file(self):
+        path = ask_file()
+        if path:
+            self.open_any(path)
+
+    def draw_import(self):
+        scr, imp = self.screen, self.importing
+        w, h = scr.get_size()
+        veil = pygame.Surface((w, h), pygame.SRCALPHA)
+        veil.fill((0, 0, 0, 170))
+        scr.blit(veil, (0, 0))
+        box = pygame.Rect(0, 0, min(w - 40, 760), 330)
+        box.center = (w / 2, h / 2)
+        pygame.draw.rect(scr, PANEL_BG, box, border_radius=12)
+        self.modal.append((box, lambda: None))
+        self._target = self.modal
+        x, y = box.x + 24, box.y + 20
+        field = pygame.Rect(x, y + 70, box.w - 48, 34)
+
+        if imp["mode"] == "token":
+            self.text(self.bold, "Acceso a Muscriptor (una sola vez)", (x, y))
+            lines = ["Los pesos de Muscriptor están en Hugging Face y piden aceptar su licencia (gratis, uso no comercial).",
+                     "1. Acepta la licencia  ·  2. Crea un token de lectura  ·  3. Pégalo aquí (Cmd+V) y pulsa Enter"]
+            for i, line in enumerate(lines):
+                self.text(self.small, fit(self.small, line, box.w - 48), (x, y + 26 + i * 18), TEXT_DIM)
+            shown = "•" * min(len(imp["text"]), 48)
+        else:
+            self.text(self.bold, "Importar canción a MIDI con Muscriptor", (x, y))
+            self.text(self.small, "Pega un enlace de YouTube, Spotify o SoundCloud (Cmd+V), o elige / arrastra un audio.",
+                      (x, y + 26), TEXT_DIM)
+            shown = imp["text"]
+        pygame.draw.rect(scr, (16, 17, 22), field, border_radius=8)
+        pygame.draw.rect(scr, ACCENT, field, width=1, border_radius=8)
+        caret = "|" if (pygame.time.get_ticks() // 500) % 2 == 0 else ""
+        self.text(self.font, fit(self.font, shown, field.w - 24) + caret, (field.x + 10, field.y + 8))
+
+        y = field.bottom + 14
+        if imp["mode"] == "token":
+            self.button(pygame.Rect(x, y, 230, 30), "1. Aceptar la licencia",
+                        lambda: open_url("https://huggingface.co/MuScriptor/muscriptor-medium"))
+            self.button(pygame.Rect(x + 240, y, 230, 30), "2. Crear token",
+                        lambda: open_url("https://huggingface.co/settings/tokens"))
+            if imp["msg"]:
+                self.text(self.small, fit(self.small, imp["msg"], box.w - 48), (x, y + 44), RECORD)
+        else:
+            src = classify(imp["text"]) if imp["text"].strip() else None
+            if src and src.kind == "unsupported":
+                label, col = "Spotify: pega el enlace de una canción, no de una lista o álbum", RECORD
+            elif src:
+                label = "Detectado: " + SOURCE_LABEL[src.kind] + (" (se busca la misma canción en YouTube)" if src.kind == "spotify" else "")
+                col = (126, 224, 129)
+            else:
+                label, col = ("Esperando un enlace o archivo…" if not imp["text"].strip() else "No reconozco esto"), TEXT_DIM
+            self.text(self.small, label, (x, y), col)
+            y += 30
+            self.text(self.small, "Calidad", (x, y + 6), TEXT_DIM)
+            for i, (_, name) in enumerate(MODELS):
+                r = pygame.Rect(x + 70 + i * 140, y, 132, 28)
+                sel = i == self.import_model_i
+                self.button(r, name, lambda i=i: setattr(self, "import_model_i", i),
+                            color=(52, 80, 110) if sel else ROW_HI)
+            y += 38
+            self.button(pygame.Rect(x + 70, y, 270, 28),
+                        ("Sí" if self.import_piano_only else "No") + " · Solo piano (para tocarla)",
+                        lambda: setattr(self, "import_piano_only", not self.import_piano_only),
+                        color=(52, 80, 110) if self.import_piano_only else ROW_HI)
+            y += 44
+            self.button(pygame.Rect(x, y, 190, 32), "Elegir audio…", self.pick_audio_file)
+            self.button(pygame.Rect(box.right - 24 - 210, y, 210, 32), "Convertir a MIDI (Enter)",
+                        lambda: self.start_import(classify(self.importing["text"])), color=(46, 70, 104))
+        self._target = self.areas
+        self.text(self.tiny, "Esc para cerrar · Usa solo música que tengas derecho a transcribir.",
+                  (x, box.bottom - 22), TEXT_DIM)
+
+    def draw_job(self, sub):
+        job = self.job
+        box = pygame.Rect(12, 58, min(sub.get_width() - 24, 560), 62)
+        pygame.draw.rect(sub, (30, 32, 44), box, border_radius=10)
+        pygame.draw.rect(sub, (52, 80, 110), box, width=1, border_radius=10)
+        title = job.title or SOURCE_LABEL.get(job.source.kind, "")
+        head = f"{job.stage}…" + (f"  {title}" if title else "")
+        sub.blit(self.bold.render(fit(self.bold, head, box.w - 24), True, TEXT), (box.x + 12, box.y + 8))
+        bar = pygame.Rect(box.x + 12, box.y + 34, box.w - 24, 8)
+        pygame.draw.rect(sub, (50, 52, 66), bar, border_radius=4)
+        if job.progress > 0:
+            done = bar.copy()
+            done.w = max(8, int(bar.w * job.progress))
+            pygame.draw.rect(sub, ACCENT, done, border_radius=4)
+        else:   # sin porcentaje: barra que se mueve
+            pos = (pygame.time.get_ticks() // 8) % (bar.w + 80) - 80
+            pygame.draw.rect(sub, ACCENT, pygame.Rect(bar.x + max(0, pos), bar.y, 80, 8).clip(bar), border_radius=4)
+        info = (job.detail + "  ·  " if job.detail else "") + "Esc cancela"
+        sub.blit(self.tiny.render(fit(self.tiny, info, box.w - 24), True, TEXT_DIM), (box.x + 12, box.y + 45))
+
     # --- eventos -----------------------------------------------------------------------------
     def handle(self, ev):
         if ev.type == pygame.QUIT:
             return False
         if ev.type == pygame.DROPFILE:
-            self.open(ev.file)
+            self.open_any(ev.file)
+        elif ev.type == pygame.TEXTINPUT and self.importing:
+            self.importing["text"] += ev.text
         elif ev.type == pygame.MOUSEWHEEL:
             mx, my = pygame.mouse.get_pos()
-            if self.show_panel and mx < PANEL_W and not self.picker:
+            if self.picker or self.importing:
+                pass
+            elif self.show_panel and mx < PANEL_W:
                 self.panel_scroll = max(0, self.panel_scroll - ev.y * 30)
-            elif not self.picker:
+            else:
                 self.seek(self.player.now() + ev.y * 60 / self.pps)
         elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
-            for rect, action in reversed(self.modal if self.picker else self.areas):
+            modal = self.picker or self.importing
+            for rect, action in reversed(self.modal if modal else self.areas):
                 if rect.collidepoint(ev.pos):
                     action()
                     return True
-            if self.picker:
-                self.picker = None
+            if modal:
+                self.picker = self.importing = None
                 return True
             rr = self.roll_rect()
             if rr.collidepoint(ev.pos):
@@ -551,7 +755,13 @@ class App:
     def key(self, ev):
         k = ev.key
         cmd = ev.mod & (pygame.KMOD_META | pygame.KMOD_CTRL)
+        if self.importing:
+            return self.import_key(k, cmd)
         if k == pygame.K_ESCAPE:
+            if self.job:
+                self.job.cancel()
+                self.flash("Cancelando la conversión…", 1500)
+                return True
             if self.picker:
                 self.picker = None
                 return True
@@ -567,10 +777,12 @@ class App:
             self.new_song()
         elif k == pygame.K_p:
             self.panic()
+        elif k == pygame.K_i:
+            self.open_import()
         elif k == pygame.K_o:
             path = ask_file()
             if path:
-                self.open(path)
+                self.open_any(path)
         elif k == pygame.K_h:
             self.show_help = not self.show_help
         elif k == pygame.K_TAB:
@@ -613,13 +825,14 @@ class App:
         pygame.draw.rect(self.screen, shade_up(color) if hover else color, rect, border_radius=6)
         txt = self.font.render(label, True, fg)
         self.screen.blit(txt, txt.get_rect(center=rect.center))
-        self.areas.append((rect, action))
+        self._target.append((rect, action))   # panel o cuadro abierto, según quién dibuje
+        (self.labels if self._target is self.modal else self.panel_labels)[label] = rect
 
     def draw_panel(self):
         scr = self.screen
         h = scr.get_height()
         scr.fill(PANEL_BG, (0, 0, PANEL_W, h))
-        bottom_h = 300
+        bottom_h = 340
         list_h = h - bottom_h
         mouse = pygame.mouse.get_pos()
 
@@ -687,6 +900,9 @@ class App:
                     "●  Parar grabación (R)" if rec else "●  Grabar (R)", self.toggle_record,
                     color=RECORD if blink else (120, 40, 44) if rec else ROW_HI)
         y += 40
+        self.button(pygame.Rect(14, y, PANEL_W - 28, 28), "♪  Importar canción (I)", self.open_import,
+                    color=(46, 70, 104))
+        y += 36
         half = (PANEL_W - 36) // 2
         self.button(pygame.Rect(14, y, half, 28), "Nuevo (N)", self.new_song)
         self.button(pygame.Rect(22 + half, y, half, 28), "Guardar (S)", self.save)
@@ -741,6 +957,8 @@ class App:
     def draw(self):
         scr = self.screen
         self.areas, self.modal = [], []
+        self._target = self.areas
+        self.labels, self.panel_labels = {}, {}
         w, h = scr.get_size()
         rr = self.roll_rect()
         t = self.player.now()
@@ -748,7 +966,7 @@ class App:
         self.roll.draw(sub, t, self.pps, selected=self.selected, live=self.live_notes())
 
         if not self.song.notes and not self.live_held and not self.live_trail:
-            for i, line in enumerate(("Arrastra un archivo .mid a esta ventana o pulsa O",
+            for i, line in enumerate(("Arrastra un .mid o un mp3 a esta ventana, o pulsa I para pegar un enlace",
                                       "…o toca tu piano (R graba) · Cmd+arrastra para dibujar notas")):
                 txt = self.font.render(line, True, TEXT if i == 0 else TEXT_DIM)
                 sub.blit(txt, ((rr.w - txt.get_width()) / 2, (h - KEYBOARD_H) / 2 - 20 + i * 28))
@@ -768,8 +986,12 @@ class App:
 
         if self.show_panel:
             self.draw_panel()
+        if self.job:
+            self.draw_job(sub)
         if self.picker:
             self.draw_picker()
+        if self.importing:
+            self.draw_import()
         if pygame.time.get_ticks() < self.message_until:
             txt = self.font.render(self.message, True, TEXT)
             box = txt.get_rect(center=(rr.centerx, 78)).inflate(28, 16)
@@ -780,6 +1002,7 @@ class App:
     # --- bucle -------------------------------------------------------------------------------
     def tick(self):
         self.process_midi()
+        self.check_job()
         now = time.perf_counter()
         for item in [a for a in self.auditions if a[0] <= now]:
             self.synth.noteoff(item[1], item[2])
@@ -800,6 +1023,8 @@ class App:
         self.close()
 
     def close(self):
+        if self.job:
+            self.job.cancel()
         self.stop_recording()
         self.midi_in.close()
         self.midi_log.close()

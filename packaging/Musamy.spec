@@ -6,8 +6,9 @@ ROOT = os.path.dirname(SPECPATH)  # noqa: F821  (SPECPATH lo define PyInstaller)
 a = Analysis(  # noqa: F821
     [os.path.join(ROOT, "piano_roll.py")],
     pathex=[ROOT],
-    datas=[(os.path.join(ROOT, "soundfonts"), "soundfonts")],
-    hiddenimports=["mido.backends.rtmidi", "rtmidi"],
+    datas=[(os.path.join(ROOT, "soundfonts"), "soundfonts"),
+           (os.path.join(ROOT, "muscriptor_worker.py"), ".")],
+    hiddenimports=["mido.backends.rtmidi", "rtmidi", "yt_dlp"],
     excludes=["tkinter", "numpy"],
 )
 pyz = PYZ(a.pure)  # noqa: F821
@@ -36,6 +37,11 @@ app = BUNDLE(  # noqa: F821
             "LSHandlerRank": "Alternate",
             "LSItemContentTypes": ["public.midi-audio"],
             "CFBundleTypeExtensions": ["mid", "midi"],
+        }, {
+            "CFBundleTypeName": "Audio (se convierte a MIDI)",
+            "CFBundleTypeRole": "Viewer",
+            "LSHandlerRank": "Alternate",
+            "LSItemContentTypes": ["public.audio"],
         }],
     },
 )

@@ -5,7 +5,7 @@ import bisect
 
 import pygame
 
-from keyboard import build_keys, note_name
+from keyboard import build_keys, is_black, note_name
 from midi_parser import Note, Song
 
 BG = (18, 19, 24)
@@ -23,6 +23,8 @@ PALETTE = [
 ]
 KEYBOARD_H = 120
 EDGE = 6  # px del borde superior de una nota que sirven para cambiar su duración
+BLACK_NOTE_COLOR = (21, 21, 176)   # notas de teclas negras: siempre este azul oscuro
+LIVE_BLACK_SHADE = 0.42            # lo que tocas en teclas negras: naranja más oscuro
 
 
 def shade(color, f):
@@ -49,7 +51,9 @@ class Roll:
         return self.color_of.get(key, PALETTE[0])
 
     def note_color(self, n: Note):
-        return shade(self.part_color(n.part), 0.55 + 0.45 * n.velocity / 127)
+        if is_black(n.pitch):
+            return BLACK_NOTE_COLOR
+        return shade(self.part_color(n.part), 0.78 + 0.22 * n.velocity / 127)  # la dinámica matiza
 
     def visible(self, t0, t1):
         parts = self.song.parts
@@ -137,8 +141,9 @@ class Roll:
             if y1 < 0:
                 continue
             rect = pygame.Rect(round(k.x + 1), round(y0), max(2, round(k.w - 2)), max(3, round(y1 - y0)))
-            pygame.draw.rect(surf, shade(LIVE_COLOR, 0.45), rect, border_radius=4)
-            pygame.draw.rect(surf, LIVE_COLOR, rect, width=2, border_radius=4)
+            dark = LIVE_BLACK_SHADE if is_black(pitch) else 1.0
+            pygame.draw.rect(surf, shade(LIVE_COLOR, 0.45 * dark), rect, border_radius=4)
+            pygame.draw.rect(surf, shade(LIVE_COLOR, dark), rect, width=2, border_radius=4)
             if age1 == 0:
                 sounding[pitch] = LIVE_COLOR
 

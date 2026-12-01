@@ -32,12 +32,15 @@ def one_note_midi():
 
 class AppTests(unittest.TestCase):
     def setUp(self):
+        self._orig = (piano_roll.ImportJob, piano_roll.read_clipboard)
+        piano_roll.read_clipboard = lambda: ""
         self.app = piano_roll.App(one_note_midi())
         self.app.player.seek(0.5)
         self.app.draw()
         pygame.key.set_mods(0)
 
     def tearDown(self):
+        piano_roll.ImportJob, piano_roll.read_clipboard = self._orig
         pygame.key.set_mods(0)
         self.app.close()
 
@@ -118,6 +121,119 @@ class AppTests(unittest.TestCase):
         self.assertIn("note_on", lines[0])
         self.assertNotIn("DUP", lines[0])
         self.assertIn("DUP", lines[1])
+
+    # --- importar canción ------------------------------------------------------------
+    def fake_jobs(self):
+        started = []
+
+        class FakeJob:
+            def __init__(s, source, model="medium", piano_only=False):
+                s.source, s.model, s.piano_only = source, model, piano_only
+                s.stage, s.progress, s.detail, s.title = "x", 0.0, "", ""
+                s.error = s.error_kind = s.result = None
+                s.finished = False
+                s.cancelled = False
+                started.append(s)
+
+            def start(s):
+                pass
+
+            def cancel(s):
+                s.cancelled = True
+
+        piano_roll.ImportJob = FakeJob
+        return started
+
+    def test_import_dialog_prefills_link_from_clipboard_and_starts(self):
+        started = self.fake_jobs()
+        piano_roll.read_clipboard = lambda: "https://youtu.be/dQw4w9WgXcQ"
+        self.key(pygame.K_i)
+        self.assertEqual(self.app.importing["text"], "https://youtu.be/dQw4w9WgXcQ")
+        self.app.draw()
+        self.key(pygame.K_RETURN)
+        self.assertEqual(len(started), 1)
+        self.assertEqual(started[0].source.kind, "youtube")
+        self.assertIsNone(self.app.importing)
+
+    def click(self, pos):
+        self.app.handle(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=pos))
+        self.app.handle(pygame.event.Event(pygame.MOUSEBUTTONUP, button=1, pos=pos))
+        self.app.draw()
+
+    def test_dialog_buttons_respond_to_clicks(self):
+        started = self.fake_jobs()
+        piano_roll.read_clipboard = lambda: "https://youtu.be/dQw4w9WgXcQ"
+        self.key(pygame.K_i)
+        self.app.draw()
+        self.click(self.app.labels["Rápido"].center)
+        self.assertEqual(self.app.import_model_i, 0)
+        self.click(self.app.labels["No · Solo piano (para tocarla)"].center)
+        self.assertTrue(self.app.import_piano_only)
+        self.click(self.app.labels["Convertir a MIDI (Enter)"].center)
+        self.assertEqual([(j.source.kind, j.model, j.piano_only) for j in started],
+                         [("youtube", "small", True)])
+
+    def test_panel_buttons_behind_the_dialog_do_not_react(self):
+        self.fake_jobs()
+        self.key(pygame.K_i)
+        self.app.draw()
+        rec = self.app.panel_labels["●  Grabar (R)"]
+        self.click(rec.center)                 # el clic cae fuera del cuadro: lo cierra
+        self.assertFalse(self.app.recorder.active)
+
+    def test_typing_in_dialog_does_not_trigger_shortcuts(self):
+        self.fake_jobs()
+        piano_roll.read_clipboard = lambda: "nada útil"
+        self.key(pygame.K_i)
+        self.assertEqual(self.app.importing["text"], "")
+        self.app.handle(pygame.event.Event(pygame.TEXTINPUT, text="soundcloud.com/a/b"))
+        self.key(pygame.K_n)                       # la N no debe crear un proyecto nuevo
+        self.assertEqual(len(self.app.song.notes), 1)
+        self.assertEqual(self.app.importing["text"], "soundcloud.com/a/b")
+        self.key(pygame.K_BACKSPACE)
+        self.assertEqual(self.app.importing["text"], "soundcloud.com/a/")
+        self.assertTrue(self.key(pygame.K_ESCAPE))   # Esc cierra el cuadro, no la app
+        self.assertIsNone(self.app.importing)
+
+    def test_dropping_an_mp3_converts_it_automatically(self):
+        started = self.fake_jobs()
+        d = tempfile.mkdtemp()
+        mp3 = os.path.join(d, "cancion.mp3")
+        open(mp3, "wb").close()
+        self.app.handle(pygame.event.Event(pygame.DROPFILE, file=mp3))
+        self.assertEqual([(j.source.kind, j.source.value) for j in started], [("file", mp3)])
+
+    def test_finished_job_opens_the_midi_and_escape_cancels(self):
+        started = self.fake_jobs()
+        self.app.start_import(piano_roll.classify("https://youtu.be/x"))
+        job = started[0]
+        self.key(pygame.K_ESCAPE)
+        self.assertTrue(job.cancelled)
+        job.finished, job.result = True, one_note_midi()
+        self.app.tick()
+        self.assertIsNone(self.app.job)
+        self.assertEqual(self.app.song.path, job.result)
+
+    def test_auth_error_asks_for_token_and_keeps_the_song(self):
+        started = self.fake_jobs()
+        self.app.start_import(piano_roll.classify("https://youtu.be/x"))
+        job = started[0]
+        job.finished, job.error, job.error_kind = True, "sin acceso", "auth"
+        self.app.tick()
+        self.assertEqual(self.app.importing["mode"], "token")
+        self.assertEqual(self.app.pending_source.kind, "youtube")
+        self.app.draw()
+
+    # --- colores -------------------------------------------------------------------
+    def test_black_key_notes_use_the_fixed_dark_blue(self):
+        from midi_parser import Note
+        roll = self.app.roll
+        for part in ((0, 0), (5, 3)):                       # da igual el instrumento
+            for vel in (25, 127):                           # y la fuerza
+                n = Note(61, 0, 1, vel, part[1], part[0])   # Do#
+                self.assertEqual(roll.note_color(n), (21, 21, 176))
+        white = Note(60, 0, 1, 127, 0, 0)
+        self.assertEqual(roll.note_color(white), roll.part_color((0, 0)))  # blancas: color del instrumento
 
     def test_plain_drag_still_moves(self):
         note = self.app.song.notes[0]
